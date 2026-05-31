@@ -1,274 +1,383 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-<title>.</title>
-<style>
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  body {
-    background: #000;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    height: 100dvh;
-    overflow: hidden;
-    font-family: monospace;
-  }
-  canvas { display: block; image-rendering: pixelated; }
-  #ui {
-    color: #fff;
-    font-size: 13px;
-    letter-spacing: 2px;
-    margin-bottom: 12px;
-    opacity: 0.5;
-    display: flex;
-    gap: 24px;
-  }
-  #ctrl {
-    color: #fff;
-    font-size: 11px;
-    letter-spacing: 1px;
-    margin-top: 12px;
-    opacity: 0.25;
-  }
-</style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title></title>
+  <style>
+    * { margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #f8f4ee; }
+    canvas { display: block; touch-action: none; }
+  </style>
 </head>
 <body>
-
-<div id="ui">
-  <span>SCORE <span id="score">0</span></span>
-  <span>LIVES <span id="lives">♥♥♥</span></span>
-  <span>WAVE <span id="wave">1</span></span>
-</div>
-
 <canvas id="c"></canvas>
-
-<div id="ctrl">← → MOVE &nbsp;|&nbsp; SPACE SHOOT</div>
-
 <script>
-const canvas = document.getElementById('c');
-const ctx = canvas.getContext('2d');
+'use strict';
+const cvs = document.getElementById('c');
+const ctx = cvs.getContext('2d');
 
-const W = Math.min(window.innerWidth - 16, 480);
-const H = Math.min(window.innerHeight - 120, 600);
-canvas.width = W;
-canvas.height = H;
+let W, H, nodes = [], bees = [], vigCanvas;
+const ptr = { x: -9999, y: -9999, active: false };
 
-// pixel-art invader shapes (5×5 grid, each cell = 3px)
-function drawInvader(x, y, type, color) {
-  ctx.fillStyle = color;
-  const patterns = [
-    [[1,0],[3,0],[0,1],[1,1],[2,1],[3,1],[4,1],[0,2],[2,2],[4,2],[1,3],[3,3],[0,4],[4,4]],
-    [[2,0],[1,1],[2,1],[3,1],[0,2],[1,2],[2,2],[3,2],[4,2],[1,3],[3,3],[0,4],[2,4],[4,4]],
-    [[1,0],[2,0],[3,0],[0,1],[1,1],[2,1],[3,1],[4,1],[0,2],[2,2],[4,2],[0,3],[1,3],[3,3],[4,3]],
-  ];
-  const s = 3;
-  patterns[type % 3].forEach(([dx, dy]) =>
-    ctx.fillRect(x + dx * s - 7, y + dy * s - 7, s, s));
+// Three tonal groups: base → lighter → lightest
+const BG      = '#f8f4ee';
+const PALETTE = [
+  // base
+  [210, 200, 184], [192, 180, 160], [175, 162, 140],
+  [158, 145, 122], [220, 212, 198], [198, 188, 172], [230, 222, 208],
+  // lighter
+  [236, 229, 216], [239, 233, 220], [234, 227, 214], [241, 235, 223],
+  // lightest (wispy)
+  [244, 239, 229], [246, 241, 232], [243, 238, 228], [247, 243, 235],
+];
+const LINE = [162, 148, 128];
+
+// Node physics
+const CONN   = 145;
+const CONN2  = CONN * CONN;
+const PR     = 185;
+const PR2    = PR * PR;
+const PFRC   = 420;
+const D60    = 0.93;
+const MAXSPD = 280;
+const WANDER = 13;
+
+// Bee physics
+const BEE_PR    = 280;
+const BEE_PR2   = BEE_PR * BEE_PR;
+const BEE_FORCE = 90;
+const BEE_DAMP  = 0.97;
+const BEE_MAXV  = 62;
+
+let simTime = 0;
+
+// ── setup ─────────────────────────────────────────────────────────────────────
+
+function resize() {
+  W = cvs.width  = window.innerWidth;
+  H = cvs.height = window.innerHeight;
+  makeVignette();
+  makeNodes();
+  makeBees();
 }
 
-function drawShip(x, y) {
-  ctx.fillStyle = '#0f0';
-  [[2,0],[1,1],[2,1],[3,1],[0,2],[1,2],[2,2],[3,2],[4,2]].forEach(([dx, dy]) =>
-    ctx.fillRect(x + dx * 3 - 7, y + dy * 3 - 7, 3, 3));
+function makeVignette() {
+  const vc = document.createElement('canvas');
+  vc.width = W; vc.height = H;
+  const vx = vc.getContext('2d');
+  const g = vx.createRadialGradient(
+    W * .5, H * .5, Math.min(W, H) * .18,
+    W * .5, H * .5, Math.max(W, H) * .88
+  );
+  g.addColorStop(0, 'rgba(0,0,0,0)');
+  g.addColorStop(1, 'rgba(14,7,2,0.065)');
+  vx.fillStyle = g;
+  vx.fillRect(0, 0, W, H);
+  vigCanvas = vc;
 }
 
-let score = 0, lives = 3, wave = 1;
-let ship = { x: W / 2, y: H - 30, speed: 4 };
-let bullets = [], enemyBullets = [], particles = [];
-let invaders = [], invaderDir = 1;
-let keys = {}, gameOver = false;
-let shootCooldown = 0, enemyShootTimer = 0, invaderMoveTimer = 0;
-let invaderSpeed = 40;
-
-function spawnWave() {
-  invaders = [];
-  const cols = 10, rows = Math.min(3 + wave, 6);
-  const spacingX = Math.min((W - 60) / cols, 42);
-  const spacingY = 32;
-  const startX = (W - spacingX * (cols - 1)) / 2;
-  for (let r = 0; r < rows; r++)
-    for (let c = 0; c < cols; c++)
-      invaders.push({ x: startX + c * spacingX, y: 40 + r * spacingY, type: r % 3, alive: true });
-  invaderDir = 1;
-  invaderSpeed = Math.max(8, 40 - wave * 4);
-}
-spawnWave();
-
-function explode(x, y, color) {
-  for (let i = 0; i < 10; i++) {
-    const a = Math.random() * Math.PI * 2, spd = 1 + Math.random() * 3;
-    particles.push({ x, y, vx: Math.cos(a) * spd, vy: Math.sin(a) * spd, life: 1, color });
-  }
+function makeNodes() {
+  const count = Math.min(Math.max(Math.round(W * H / 4400), 115), 360);
+  nodes = Array.from({ length: count }, () => {
+    const col = PALETTE[Math.floor(Math.random() * PALETTE.length)];
+    const br  = 1.8 + Math.random() * 3.6;
+    return {
+      x:   Math.random() * W,
+      y:   Math.random() * H,
+      vx:  (Math.random() - .5) * 28,
+      vy:  (Math.random() - .5) * 28,
+      dir: Math.random() * Math.PI * 2,
+      br,
+      ph:  Math.random() * Math.PI * 2,
+      bf:  .18 + Math.random() * .48,
+      col,
+      al:  .58 + Math.random() * .36,
+    };
+  });
 }
 
-const starField = Array.from({ length: 60 }, () => ({ x: Math.random() * W, y: Math.random() * H }));
+function makeBees() {
+  // Keep existing bees if already alive, otherwise spawn fresh
+  if (bees.length === 3) return;
+  bees = Array.from({ length: 3 }, () => ({
+    x:        Math.random() * W,
+    y:        Math.random() * H,
+    vx:       (Math.random() - .5) * 20,
+    vy:       (Math.random() - .5) * 20,
+    dir:      Math.random() * Math.PI * 2,
+    wingPh:   Math.random() * Math.PI * 2,
+    bobPh:    Math.random() * Math.PI * 2,
+  }));
+}
+
+// ── update ────────────────────────────────────────────────────────────────────
 
 function update(dt) {
-  if (gameOver) return;
+  simTime += dt;
+  const nodeDamp = Math.pow(D60, dt * 60);
+  const beeDamp  = Math.pow(BEE_DAMP, dt * 60);
 
-  // ship move
-  if (keys['ArrowLeft'] || keys['a']) ship.x = Math.max(15, ship.x - ship.speed);
-  if (keys['ArrowRight'] || keys['d']) ship.x = Math.min(W - 15, ship.x + ship.speed);
+  // nodes
+  for (const n of nodes) {
+    n.dir += (Math.random() - .5) * .07 * dt * 60;
+    n.vx  += Math.cos(n.dir) * WANDER * dt;
+    n.vy  += Math.sin(n.dir) * WANDER * dt;
 
-  // shoot
-  shootCooldown -= dt;
-  if ((keys[' '] || keys['z']) && shootCooldown <= 0) {
-    bullets.push({ x: ship.x, y: ship.y - 16, vy: -10 });
-    shootCooldown = 0.25;
-  }
-
-  bullets = bullets.filter(b => { b.y += b.vy; return b.y > 0; });
-
-  // invader move
-  invaderMoveTimer -= dt;
-  if (invaderMoveTimer <= 0) {
-    invaderMoveTimer = invaderSpeed / 1000;
-    const alive = invaders.filter(i => i.alive);
-    let wall = false;
-    alive.forEach(inv => { inv.x += invaderDir * 10; if (inv.x > W - 15 || inv.x < 15) wall = true; });
-    if (wall) { invaderDir *= -1; alive.forEach(inv => inv.y += 12); }
-    if (alive.some(inv => inv.y > H - 50)) { lives = 0; endGame(); }
-  }
-
-  // enemy shoot
-  enemyShootTimer -= dt;
-  if (enemyShootTimer <= 0) {
-    enemyShootTimer = Math.max(0.4, 1.5 - wave * 0.1);
-    const alive = invaders.filter(i => i.alive);
-    if (alive.length) {
-      const s = alive[Math.floor(Math.random() * alive.length)];
-      enemyBullets.push({ x: s.x, y: s.y, vy: 4 + wave * 0.3 });
-    }
-  }
-
-  enemyBullets = enemyBullets.filter(b => {
-    b.y += b.vy;
-    if (b.y > H) return false;
-    if (Math.abs(b.x - ship.x) < 14 && Math.abs(b.y - ship.y) < 14) {
-      explode(ship.x, ship.y, '#f55');
-      if (--lives <= 0) { updateLives(); endGame(); return false; }
-      updateLives();
-      return false;
-    }
-    return true;
-  });
-
-  // bullet-invader collision
-  bullets = bullets.filter(b => {
-    let hit = false;
-    invaders.forEach(inv => {
-      if (!inv.alive || hit) return;
-      if (Math.abs(b.x - inv.x) < 14 && Math.abs(b.y - inv.y) < 12) {
-        inv.alive = false; hit = true;
-        score += (3 - inv.type) * 10 * wave;
-        document.getElementById('score').textContent = score;
-        explode(inv.x, inv.y, ['#0ff','#f0f','#ff0'][inv.type]);
+    if (ptr.active) {
+      const dx = n.x - ptr.x, dy = n.y - ptr.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < PR2 && d2 > 1) {
+        const d   = Math.sqrt(d2);
+        const acc = PFRC * (1 - d / PR) * dt;
+        n.vx += dx / d * acc;
+        n.vy += dy / d * acc;
       }
-    });
-    return !hit;
-  });
+    }
 
-  if (invaders.every(i => !i.alive)) {
-    wave++; document.getElementById('wave').textContent = wave;
-    spawnWave(); bullets = []; enemyBullets = [];
+    n.vx *= nodeDamp;
+    n.vy *= nodeDamp;
+    const spd2 = n.vx * n.vx + n.vy * n.vy;
+    if (spd2 > MAXSPD * MAXSPD) {
+      const s = MAXSPD / Math.sqrt(spd2);
+      n.vx *= s; n.vy *= s;
+    }
+
+    n.x += n.vx * dt;
+    n.y += n.vy * dt;
+
+    if      (n.x < -55)    n.x += W + 110;
+    else if (n.x > W + 55) n.x -= W + 110;
+    if      (n.y < -55)    n.y += H + 110;
+    else if (n.y > H + 55) n.y -= H + 110;
   }
 
-  particles = particles.filter(p => { p.x += p.vx; p.y += p.vy; p.life -= dt * 2; return p.life > 0; });
-}
+  // bees
+  for (const b of bees) {
+    // Gentle wander
+    b.dir += (Math.random() - .5) * .05 * dt * 60;
+    b.vx  += Math.cos(b.dir) * 5 * dt;
+    b.vy  += Math.sin(b.dir) * 5 * dt;
 
-function updateLives() {
-  document.getElementById('lives').textContent = '♥'.repeat(Math.max(0, lives));
-}
-function endGame() { gameOver = true; }
+    // Attraction toward pointer
+    if (ptr.active) {
+      const dx = ptr.x - b.x, dy = ptr.y - b.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 > 1) {
+        const d   = Math.sqrt(d2);
+        const fac = Math.max(0, 1 - d / BEE_PR);
+        const acc = BEE_FORCE * fac * dt;
+        b.vx += dx / d * acc;
+        b.vy += dy / d * acc;
+      }
+    }
 
-function draw() {
-  ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = 'rgba(255,255,255,0.25)';
-  starField.forEach(s => ctx.fillRect(s.x, s.y, 1, 1));
+    b.vx *= beeDamp;
+    b.vy *= beeDamp;
+    const bspd2 = b.vx * b.vx + b.vy * b.vy;
+    if (bspd2 > BEE_MAXV * BEE_MAXV) {
+      const s = BEE_MAXV / Math.sqrt(bspd2);
+      b.vx *= s; b.vy *= s;
+    }
 
-  if (!gameOver) {
-    drawShip(ship.x, ship.y);
-    const colors = ['#0ff', '#f0f', '#ff0'];
-    invaders.forEach(inv => { if (inv.alive) drawInvader(inv.x, inv.y, inv.type, colors[inv.type]); });
-    ctx.fillStyle = '#0f0';
-    bullets.forEach(b => ctx.fillRect(b.x - 1, b.y - 6, 2, 6));
-    ctx.fillStyle = '#f44';
-    enemyBullets.forEach(b => ctx.fillRect(b.x - 1, b.y, 2, 6));
-  } else {
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#fff';
-    ctx.font = `bold ${Math.floor(W / 12)}px monospace`;
-    ctx.fillText('GAME OVER', W / 2, H / 2 - 20);
-    ctx.font = `${Math.floor(W / 20)}px monospace`;
-    ctx.fillStyle = '#aaa';
-    ctx.fillText(`SCORE  ${score}`, W / 2, H / 2 + 18);
-    ctx.fillStyle = '#555';
-    ctx.font = `${Math.floor(W / 28)}px monospace`;
-    ctx.fillText('tap or press SPACE to restart', W / 2, H / 2 + 52);
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+
+    if      (b.x < -30)    b.x += W + 60;
+    else if (b.x > W + 30) b.x -= W + 60;
+    if      (b.y < -30)    b.y += H + 60;
+    else if (b.y > H + 60) b.y -= H + 60;
   }
+}
 
-  particles.forEach(p => {
-    ctx.globalAlpha = p.life;
-    ctx.fillStyle = p.color;
-    ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
-  });
+// ── draw ──────────────────────────────────────────────────────────────────────
+
+function drawBee(b) {
+  const speed = Math.sqrt(b.vx * b.vx + b.vy * b.vy);
+  const angle = speed > 2 ? Math.atan2(b.vy, b.vx) : b.dir;
+  const bob   = Math.sin(simTime * 2.2 + b.bobPh) * 2;
+  const wingY = Math.sin(simTime * 18 + b.wingPh);
+
+  ctx.save();
+  ctx.translate(b.x, b.y + bob);
+  ctx.rotate(angle);
+
+  // Wings (translucent, flapping vertically)
+  ctx.globalAlpha = 0.55;
+  ctx.fillStyle = 'rgba(252, 246, 228, 0.85)';
+  ctx.strokeStyle = 'rgba(195, 175, 130, 0.4)';
+  ctx.lineWidth = 0.5;
+
+  // left wing
+  ctx.save();
+  ctx.scale(1, 0.7 + wingY * 0.3);
+  ctx.beginPath();
+  ctx.ellipse(-2, -7, 5, 9, -0.4, 0, Math.PI * 2);
+  ctx.fill(); ctx.stroke();
+  ctx.restore();
+
+  // right wing
+  ctx.save();
+  ctx.scale(1, 0.7 + wingY * 0.3);
+  ctx.beginPath();
+  ctx.ellipse(4, -7, 5, 9, 0.4, 0, Math.PI * 2);
+  ctx.fill(); ctx.stroke();
+  ctx.restore();
+
+  // Body
+  ctx.globalAlpha = 0.88;
+  ctx.save();
+  ctx.beginPath();
+  ctx.ellipse(1, 0, 5, 7, 0, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(205, 172, 98, 0.9)';
+  ctx.fill();
+
+  // Stripes (clip to body)
+  ctx.clip();
+  ctx.fillStyle = 'rgba(148, 115, 52, 0.55)';
+  ctx.fillRect(-6, -3, 12, 2.5);
+  ctx.fillRect(-6,  2, 12, 2.5);
+  ctx.restore();
+
+  // Body outline
+  ctx.beginPath();
+  ctx.ellipse(1, 0, 5, 7, 0, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(160, 128, 60, 0.35)';
+  ctx.lineWidth = 0.7;
+  ctx.stroke();
+
+  // Head
+  ctx.beginPath();
+  ctx.arc(1, -8, 3.2, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(190, 158, 82, 0.9)';
+  ctx.fill();
+
+  // Antennae
+  ctx.strokeStyle = 'rgba(155, 122, 52, 0.7)';
+  ctx.lineWidth = 0.8;
+  ctx.globalAlpha = 0.7;
+
+  ctx.beginPath();
+  ctx.moveTo(-1, -11);
+  ctx.quadraticCurveTo(-5, -16, -6, -19);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(-6, -19, 1.2, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(155, 122, 52, 0.8)';
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(3, -11);
+  ctx.quadraticCurveTo(6, -16, 7, -19);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(7, -19, 1.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
   ctx.globalAlpha = 1;
 }
 
-let last = 0;
+function draw() {
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, W, H);
+
+  // Warm glow around pointer
+  if (ptr.active) {
+    const g = ctx.createRadialGradient(ptr.x, ptr.y, 0, ptr.x, ptr.y, PR * 1.05);
+    g.addColorStop(0,   'rgba(255,246,220,0.14)');
+    g.addColorStop(.45, 'rgba(255,242,210,0.05)');
+    g.addColorStop(1,   'rgba(255,242,210,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // Connection lines
+  const [lr, lg, lb] = LINE;
+  for (let i = 0; i < nodes.length - 1; i++) {
+    const a = nodes[i];
+    for (let j = i + 1; j < nodes.length; j++) {
+      const b  = nodes[j];
+      const dx = a.x - b.x, dy = a.y - b.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < CONN2) {
+        const fac = 1 - Math.sqrt(d2) / CONN;
+        ctx.globalAlpha = fac * fac * 0.27;
+        ctx.lineWidth   = .35 + fac * .95;
+        ctx.strokeStyle = `rgb(${lr},${lg},${lb})`;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+    }
+  }
+  ctx.globalAlpha = 1;
+
+  // Nodes
+  for (const n of nodes) {
+    const [r, g, b] = n.col;
+    const rad = n.br * (1 + Math.sin(simTime * n.bf + n.ph) * .16);
+
+    const hg = ctx.createRadialGradient(n.x, n.y, 0, n.x, n.y, rad * 3.4);
+    hg.addColorStop(0, `rgba(${r},${g},${b},${(n.al * .26).toFixed(3)})`);
+    hg.addColorStop(1, `rgba(${r},${g},${b},0)`);
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, rad * 3.4, 0, Math.PI * 2);
+    ctx.fillStyle = hg;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, rad, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(${r},${g},${b},${n.al})`;
+    ctx.fill();
+  }
+
+  // Bees (drawn above nodes, below vignette)
+  for (const b of bees) drawBee(b);
+
+  ctx.drawImage(vigCanvas, 0, 0);
+}
+
+// ── loop ──────────────────────────────────────────────────────────────────────
+
+let lastTs = 0;
 function loop(ts) {
-  update(Math.min((ts - last) / 1000, 0.05));
-  last = ts;
+  const dt = Math.min((ts - lastTs) * .001, .05);
+  lastTs = ts;
+  update(dt);
   draw();
   requestAnimationFrame(loop);
 }
-requestAnimationFrame(loop);
 
-function restart() {
-  score = 0; lives = 3; wave = 1;
-  document.getElementById('score').textContent = 0;
-  document.getElementById('wave').textContent = 1;
-  updateLives();
-  bullets = []; enemyBullets = []; particles = [];
-  ship.x = W / 2;
-  gameOver = false;
-  spawnWave();
-}
+// ── events ────────────────────────────────────────────────────────────────────
 
-document.addEventListener('keydown', e => {
-  keys[e.key] = true;
-  if (gameOver && e.key === ' ') restart();
-  if ([' ','ArrowLeft','ArrowRight'].includes(e.key)) e.preventDefault();
+window.addEventListener('resize', resize);
+
+cvs.addEventListener('mousemove', e => {
+  ptr.x = e.clientX; ptr.y = e.clientY; ptr.active = true;
 });
-document.addEventListener('keyup', e => { keys[e.key] = false; });
+cvs.addEventListener('mouseleave', () => { ptr.active = false; });
 
-// Touch controls
-let touchStartX = 0;
-canvas.addEventListener('touchstart', e => {
+cvs.addEventListener('touchstart', e => {
   e.preventDefault();
-  touchStartX = e.touches[0].clientX;
-  if (gameOver) { restart(); return; }
-  keys[' '] = true;
+  ptr.x = e.touches[0].clientX;
+  ptr.y = e.touches[0].clientY;
+  ptr.active = true;
 }, { passive: false });
 
-canvas.addEventListener('touchmove', e => {
+cvs.addEventListener('touchmove', e => {
   e.preventDefault();
-  const dx = e.touches[0].clientX - touchStartX;
-  keys['ArrowLeft'] = dx < -5;
-  keys['ArrowRight'] = dx > 5;
-  touchStartX = e.touches[0].clientX;
+  ptr.x = e.touches[0].clientX;
+  ptr.y = e.touches[0].clientY;
 }, { passive: false });
 
-canvas.addEventListener('touchend', e => {
-  e.preventDefault();
-  keys['ArrowLeft'] = keys['ArrowRight'] = keys[' '] = false;
-}, { passive: false });
+cvs.addEventListener('touchend', () => { ptr.active = false; });
 
-if ('ontouchstart' in window)
-  document.getElementById('ctrl').textContent = 'drag to move · touch to shoot';
+// ── start ─────────────────────────────────────────────────────────────────────
+
+resize();
+requestAnimationFrame(loop);
 </script>
 </body>
 </html>
